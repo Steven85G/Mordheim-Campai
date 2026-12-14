@@ -1,0 +1,84 @@
+rules_version = '2';
+
+// Reglas de seguridad de la campaña de Mordheim.
+// - Todo el mundo puede CONSULTAR (sin iniciar sesión).
+// - Para modificar hay que entrar con Google.
+// - Cada jugador solo edita sus bandas y las bajas de sus bandas.
+// - Cualquiera puede registrar partidas; solo las editan/borran quien la registró,
+//   los jugadores que participan o un administrador.
+// - Administradores: documentos en la colección "admins" cuyo ID es el UID del usuario
+//   (se crean a mano desde la consola de Firebase).
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() { return request.auth != null; }
+    function me() { return request.auth.uid; }
+    function isAdmin() { return signedIn() && exists(/databases/$(database)/documents/admins/$(me())); }
+    function bandDoc(id) { return get(/databases/$(database)/documents/bands/$(id)).data; }
+    function matchDoc(id) { return get(/databases/$(database)/documents/matches/$(id)).data; }
+    function count(v) { return v is int && v >= 0 && v <= 99; }
+    function shortText(v, max) { return v is string && v.size() <= max; }
+
+    match /admins/{id} {
+      allow read: if true;
+      allow write: if false;            // solo desde la consola
+    }
+
+    match /users/{userId} {
+      allow read: if true;
+      allow create, update: if signedIn() && (me() == userId || isAdmin())
+        && request.resource.data.keys().hasOnly(['name'])
+        && shortText(request.resource.data.name, 40) && request.resource.data.name.size() > 0;
+    }
+
+    match /bands/{bandId} {
+      function validBand(d) {
+        return shortText(d.name, 60) && d.name.size() > 0
+          && shortText(d.faction, 60) && shortText(d.notes, 1000)
+          && d.roster is list && d.roster.size() <= 40
+          && d.ownerUid is string;
+      }
+      allow read: if true;
+      allow create: if signedIn() && request.resource.data.ownerUid == me() && validBand(request.resource.data);
+      allow update: if signedIn() && validBand(request.resource.data)
+        && ((resource.data.ownerUid == me() && request.resource.data.ownerUid == me()) || isAdmin());
+      allow delete: if signedIn() && (resource.data.ownerUid == me() || isAdmin());
+    }
+
+    match /matches/{matchId} {
+      function validMatch(d) {
+        return d.bandIds is list && d.bandIds.size() >= 2 && d.bandIds.size() <= 12
+          && d.winnerBandIds is list && d.bandIds.hasAll(d.winnerBandIds)
+          && d.playerUids is list && d.date is string && shortText(d.scenario, 80);
+      }
+      function canEdit() {
+        return resource.data.createdBy == me() || me() in resource.data.playerUids || isAdmin();
+      }
+      allow read: if true;
+      allow create: if signedIn() && request.resource.data.createdBy == me() && validMatch(request.resource.data);
+      allow update: if signedIn() && canEdit() && validMatch(request.resource.data)
+        && request.resource.data.createdBy == resource.data.createdBy;
+      allow delete: if signedIn() && canEdit();
+    }
+
+    // Bajas enemigas causadas por una banda en una partida. ID = <matchId>_<bandId>
+    match /results/{resId} {
+      allow read: if true;
+      allow create, update: if signedIn()
+        && resId == request.resource.data.matchId + '_' + request.resource.data.bandId
+        && request.resource.data.keys().hasOnly(['matchId', 'bandId', 'ownerUid', 'heroes', 'hench', 'updatedAt'])
+        && count(request.resource.data.heroes) && count(request.resource.data.hench)
+        && request.resource.data.bandId in matchDoc(request.resource.data.matchId).bandIds
+        && (bandDoc(request.resource.data.bandId).ownerUid == me() || isAdmin());
+      allow delete: if signedIn() && (bandDoc(resource.data.bandId).ownerUid == me() || isAdmin());
+    }
+
+    // Historial: se puede añadir, no modificar
+    match /log/{id} {
+      allow read: if true;
+      allow create: if signedIn() && request.resource.data.uid == me() && shortText(request.resource.data.text, 300);
+      allow delete: if isAdmin();
+    }
+  }
+}
